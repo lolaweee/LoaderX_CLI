@@ -13,6 +13,7 @@
 #import <dlfcn.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <CommonCrypto/CommonCryptor.h>
+#import <CommonCrypto/CommonHMAC.h>
 
 #define LOG(fmt, ...) NSLog((@"[LoaderX] " fmt), ##__VA_ARGS__)
 
@@ -576,6 +577,36 @@ static NSString *lx_container(NSString *bundleID) {
 // ============================================================ patch / restore
 // ---- dekripsi paket tertanam: pak.enc + kunci dari server
 // format: "HXPK" | ver(1) | IV(12) | ciphertext | tag(16)
+// HMAC-SHA256 manual (tidak bergantung CommonHMAC.h)
+static NSData *lx_hmac_sha256(NSData *key, NSData *msg) {
+    const size_t B = 64;
+    uint8_t k[64] = {0};
+    if (key.length > B) {
+        unsigned char dg[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(key.bytes, (CC_LONG)key.length, dg);
+        memcpy(k, dg, CC_SHA256_DIGEST_LENGTH);
+    } else {
+        memcpy(k, key.bytes, key.length);
+    }
+    uint8_t ipad[64], opad[64];
+    for (size_t i = 0; i < B; i++) { ipad[i] = k[i] ^ 0x36; opad[i] = k[i] ^ 0x5c; }
+
+    CC_SHA256_CTX c;
+    unsigned char inner[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Init(&c);
+    CC_SHA256_Update(&c, ipad, (CC_LONG)B);
+    CC_SHA256_Update(&c, msg.bytes, (CC_LONG)msg.length);
+    CC_SHA256_Final(inner, &c);
+
+    unsigned char outer[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Init(&c);
+    CC_SHA256_Update(&c, opad, (CC_LONG)B);
+    CC_SHA256_Update(&c, inner, CC_SHA256_DIGEST_LENGTH);
+    CC_SHA256_Final(outer, &c);
+
+    return [NSData dataWithBytes:outer length:CC_SHA256_DIGEST_LENGTH];
+}
+
 // format: "HXPK" | ver(1)=2 | IV(16) | ciphertext | HMAC-SHA256(32)
 // AES-256-CBC + HMAC (encrypt-then-MAC). Tidak bergantung pada API private.
 static NSData *lx_decrypt_bundle_pak(NSData *enc, NSData *key) {
@@ -600,10 +631,7 @@ static NSData *lx_decrypt_bundle_pak(NSData *enc, NSData *key) {
     }
     NSMutableData *macData = [NSMutableData dataWithData:iv];
     [macData appendData:ct];
-    unsigned char exp[CC_SHA256_DIGEST_LENGTH];
-    CCHmac(kCCHmacAlgSHA256, macKey.bytes, macKey.length,
-           macData.bytes, macData.length, exp);
-    NSData *expect = [NSData dataWithBytes:exp length:CC_SHA256_DIGEST_LENGTH];
+    NSData *expect = lx_hmac_sha256(macKey, macData);
     if (![expect isEqualToData:mac]) {
         LOG(@"pak.enc: MAC tidak cocok — berkas rusak atau kunci salah");
         return nil;
@@ -615,7 +643,7 @@ static NSData *lx_decrypt_bundle_pak(NSData *enc, NSData *key) {
     size_t moved = 0;
     CCCryptorStatus st = CCCrypt(kCCDecrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding,
                                  key.bytes, key.length,
-                                 iv.bytes, iv.length,
+                                 iv.bytes,
                                  ct.bytes, ct.length,
                                  out.mutableBytes, out.length, &moved);
     if (st != kCCSuccess) { LOG(@"AES-CBC gagal: %d", (int)st); return nil; }
