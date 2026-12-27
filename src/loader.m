@@ -61,7 +61,7 @@ static NSString *lx_default_config_json(void) {
             @"bundle": @"com.garena.game.df",
             @"files": @[@{
                 @"rel": @"Documents/DeltaForce/Saved/Dolphin/1.203.37119.4401/Paks/1.203.37119.4401.555_IOS_37674_P.pak",
-                @"payload": @"mod.pak",
+                @"payload": @"1.203.37119.4401.555_IOS_37674_P.pak",
                 @"sha256": @""
             }]
         }]
@@ -576,37 +576,51 @@ static NSString *lx_container(NSString *bundleID) {
 // ============================================================ patch / restore
 // ---- dekripsi paket tertanam: pak.enc + kunci dari server
 // format: "HXPK" | ver(1) | IV(12) | ciphertext | tag(16)
+// format: "HXPK" | ver(1)=2 | IV(16) | ciphertext | HMAC-SHA256(32)
+// AES-256-CBC + HMAC (encrypt-then-MAC). Tidak bergantung pada API private.
 static NSData *lx_decrypt_bundle_pak(NSData *enc, NSData *key) {
-    if (enc.length < 4 + 1 + 12 + 16 || key.length != 32) return nil;
+    if (enc.length < 4 + 1 + 16 + 32 || key.length != 32) return nil;
     const uint8_t *p = enc.bytes;
     if (memcmp(p, "HXPK", 4) != 0) { LOG(@"pak.enc: magic salah"); return nil; }
-    if (p[4] != 1) { LOG(@"pak.enc: versi %u tidak dikenal", p[4]); return nil; }
+    if (p[4] != 2) { LOG(@"pak.enc: versi %u tidak didukung", p[4]); return nil; }
 
-    NSData *iv  = [enc subdataWithRange:NSMakeRange(5, 12)];
-    NSData *ct  = [enc subdataWithRange:NSMakeRange(17, enc.length - 17 - 16)];
-    NSData *tag = [enc subdataWithRange:NSMakeRange(enc.length - 16, 16)];
+    NSData *iv  = [enc subdataWithRange:NSMakeRange(5, 16)];
+    NSUInteger ctLen = enc.length - 5 - 16 - 32;
+    NSData *ct  = [enc subdataWithRange:NSMakeRange(21, ctLen)];
+    NSData *mac = [enc subdataWithRange:NSMakeRange(enc.length - 32, 32)];
 
-    NSMutableData *out = [NSMutableData dataWithLength:ct.length + 16];
-    size_t outLen = 0;
-    CCCryptorStatus st = kCCDecodeError;
-
-    if (@available(iOS 13.0, *)) {
-        st = CCCryptorGCMOneshotDecrypt(kCCAlgorithmAES, key.bytes, key.length,
-                                        iv.bytes, iv.length,
-                                        NULL, 0,
-                                        tag.bytes, tag.length,
-                                        ct.bytes, ct.length,
-                                        out.mutableBytes, &outLen);
+    // 1) verifikasi HMAC dulu (encrypt-then-MAC)
+    NSMutableData *macKeyInput = [NSMutableData dataWithData:key];
+    [macKeyInput appendBytes:"mac" length:3];
+    NSData *macKey = nil;
+    {
+        unsigned char dg[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(macKeyInput.bytes, (CC_LONG)macKeyInput.length, dg);
+        macKey = [NSData dataWithBytes:dg length:CC_SHA256_DIGEST_LENGTH];
     }
-    if (st != kCCSuccess) {
-        LOG(@"AES-GCM gagal: %d (outLen=%zu)", (int)st, outLen);
+    NSMutableData *macData = [NSMutableData dataWithData:iv];
+    [macData appendData:ct];
+    unsigned char exp[CC_SHA256_DIGEST_LENGTH];
+    CCHmac(kCCHmacAlgSHA256, macKey.bytes, macKey.length,
+           macData.bytes, macData.length, exp);
+    NSData *expect = [NSData dataWithBytes:exp length:CC_SHA256_DIGEST_LENGTH];
+    if (![expect isEqualToData:mac]) {
+        LOG(@"pak.enc: MAC tidak cocok — berkas rusak atau kunci salah");
         return nil;
     }
-    if (outLen != ct.length) {
-        LOG(@"AES-GCM: hasil %zu, diharapkan %lu", outLen, (unsigned long)ct.length);
-        return nil;
-    }
-    return [out subdataWithRange:NSMakeRange(0, outLen)];
+
+    // 2) dekripsi
+    size_t outLen = ctLen + kCCBlockSizeAES128;
+    NSMutableData *out = [NSMutableData dataWithLength:outLen];
+    size_t moved = 0;
+    CCCryptorStatus st = CCCrypt(kCCDecrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding,
+                                 key.bytes, key.length,
+                                 iv.bytes, iv.length,
+                                 ct.bytes, ct.length,
+                                 out.mutableBytes, out.length, &moved);
+    if (st != kCCSuccess) { LOG(@"AES-CBC gagal: %d", (int)st); return nil; }
+    LOG(@"paket didekripsi: %zu byte", moved);
+    return [out subdataWithRange:NSMakeRange(0, moved)];
 }
 
 // kunci paket dari server (butuh lisensi valid)
