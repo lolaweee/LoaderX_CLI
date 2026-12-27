@@ -1,0 +1,91 @@
+name: Build LoaderX IPA
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Build app binary
+        run: |
+          set -e
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          mkdir -p build
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -isysroot "$SDK" \
+            -miphoneos-version-min=15.0 \
+            -fobjc-arc -O2 \
+            -framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore -framework Security \
+            -Wl,-undefined,dynamic_lookup \
+            -o build/LoaderX \
+            src/app.m src/loader.m
+          file build/LoaderX
+          ls -l build/LoaderX
+
+      - name: Ad-hoc codesign (real codesign, not a stub)
+        run: |
+          set -e
+          codesign -f -s - --timestamp=none build/LoaderX
+          codesign -dvvv build/LoaderX || true
+          echo "--- load commands"
+          otool -l build/LoaderX | grep -A3 LC_CODE_SIGNATURE
+
+      - name: Assemble .app
+        run: |
+          set -e
+          APP=out/Payload/LoaderX.app
+          mkdir -p "$APP"
+          cp build/LoaderX "$APP/LoaderX"
+          cp src/Info.plist "$APP/Info.plist"
+          cp src/PkgInfo "$APP/PkgInfo" 2>/dev/null || printf 'APPL????' > "$APP/PkgInfo"
+          cp src/res/AppIcon60x60@2x.png "$APP/AppIcon60x60@2x.png"
+          cp src/res/AppIcon60x60@3x.png "$APP/AppIcon60x60@3x.png"
+          cp src/res/pak.enc "$APP/pak.enc"
+          chmod +x "$APP/LoaderX"
+
+      - name: Sign the .app bundle
+        run: |
+          set -e
+          APP=out/Payload/LoaderX.app
+          # ad-hoc sign bundle (menghasilkan _CodeSignature/CodeResources)
+          codesign -f -s - --timestamp=none "$APP" || \
+            codesign -f -s - --timestamp=none --deep "$APP"
+          codesign -dvv "$APP" || true
+          ls -la "$APP/_CodeSignature" || true
+
+      - name: Pack IPA
+        run: |
+          set -e
+          cd out
+          zip -qry ../LoaderX_unsigned.ipa Payload
+          cd ..
+          ls -l LoaderX_unsigned.ipa
+          unzip -l LoaderX_unsigned.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: LoaderX-ipa
+          path: LoaderX_unsigned.ipa
+          retention-days: 30
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: |
+            build/
+            out/
+          retention-days: 7
