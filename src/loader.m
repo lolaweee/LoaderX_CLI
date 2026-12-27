@@ -574,6 +574,79 @@ static NSString *lx_container(NSString *bundleID) {
 }
 
 // ============================================================ patch / restore
+// ---- dekripsi paket tertanam: pak.enc + kunci dari server
+// format: "HXPK" | ver(1) | IV(12) | ciphertext | tag(16)
+static NSData *lx_decrypt_bundle_pak(NSData *enc, NSData *key) {
+    if (enc.length < 4 + 1 + 12 + 16 || key.length != 32) return nil;
+    const uint8_t *p = enc.bytes;
+    if (memcmp(p, "HXPK", 4) != 0) { LOG(@"pak.enc: magic salah"); return nil; }
+    if (p[4] != 1) { LOG(@"pak.enc: versi %u tidak dikenal", p[4]); return nil; }
+
+    NSData *iv  = [enc subdataWithRange:NSMakeRange(5, 12)];
+    NSData *ct  = [enc subdataWithRange:NSMakeRange(17, enc.length - 17 - 16)];
+    NSData *tag = [enc subdataWithRange:NSMakeRange(enc.length - 16, 16)];
+
+    NSMutableData *out = [NSMutableData dataWithLength:ct.length + 16];
+    size_t outLen = 0;
+    CCCryptorStatus st = kCCDecodeError;
+
+    if (@available(iOS 13.0, *)) {
+        st = CCCryptorGCMOneshotDecrypt(kCCAlgorithmAES, key.bytes, key.length,
+                                        iv.bytes, iv.length,
+                                        NULL, 0,
+                                        tag.bytes, tag.length,
+                                        ct.bytes, ct.length,
+                                        out.mutableBytes, &outLen);
+    }
+    if (st != kCCSuccess) {
+        LOG(@"AES-GCM gagal: %d (outLen=%zu)", (int)st, outLen);
+        return nil;
+    }
+    if (outLen != ct.length) {
+        LOG(@"AES-GCM: hasil %zu, diharapkan %lu", outLen, (unsigned long)ct.length);
+        return nil;
+    }
+    return [out subdataWithRange:NSMakeRange(0, outLen)];
+}
+
+// kunci paket dari server (butuh lisensi valid)
+static NSData *lx_fetch_pak_key(NSString *licKey) {
+    if (!licKey.length) return nil;
+    NSURL *u = [NSURL URLWithString:[kLicenseURL stringByAppendingString:@"/api/package"]];
+    NSMutableURLRequest *rq = [NSMutableURLRequest requestWithURL:u];
+    rq.HTTPMethod = @"POST";
+    rq.timeoutInterval = 25;
+    [rq setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    NSDictionary *body = @{ @"key": licKey, @"device_id": lx_device_id(),
+                            @"package_id": @"df" };
+    rq.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:NULL];
+
+    __block NSData *data = nil; __block NSHTTPURLResponse *resp = nil;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [[NSURLSession.sharedSession dataTaskWithRequest:rq
+        completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+            data = d; resp = (NSHTTPURLResponse *)r;
+            dispatch_semaphore_signal(sem);
+        }] resume];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+    if (!data) { LOG(@"pak: server tidak menjawab"); return nil; }
+
+    NSString *ts = [resp valueForHTTPHeaderField:@"X-Timestamp"];
+    NSString *sg = [resp valueForHTTPHeaderField:@"X-Signature"];
+    if (!ts.length || !sg.length || !lx_verify_sig(ts, data, sg)) {
+        LOG(@"pak: tanda tangan respons tidak sah");
+        return nil;
+    }
+    NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    if (![j[@"valid"] boolValue]) {
+        LOG(@"pak: server menolak (%@)", j[@"reason"]);
+        return nil;
+    }
+    NSString *b64 = j[@"pak_key"];
+    if (!b64.length) { LOG(@"pak: pak_key kosong"); return nil; }
+    return lx_b64dec(b64);
+}
+
 static NSDictionary *lx_apply(LXConfig *cfg) {
     NSMutableArray *log = [NSMutableArray array];
     NSMutableDictionary *j = lx_journal();
@@ -589,9 +662,33 @@ static NSDictionary *lx_apply(LXConfig *cfg) {
         for (LXFileRule *r in t.files) {
             if (!lx_safe_rel(r.rel)) { [log addObject:[NSString stringWithFormat:@"✕ path tidak aman: %@", r.rel]]; fail++; continue; }
 
-            NSString *src = [[lx_ws() stringByAppendingPathComponent:@"payloads"]
-                                stringByAppendingPathComponent:r.payload];
-            NSData *payload = [NSData dataWithContentsOfFile:src];
+            // payload berasal dari pak.enc yang tertanam, didekripsi dengan
+            // kunci dari server. Tidak ada plaintext di disk.
+            NSData *payload = nil;
+            NSString *bundled = [NSBundle.mainBundle.bundlePath
+                                 stringByAppendingPathComponent:@"pak.enc"];
+            NSData *enc = [NSData dataWithContentsOfFile:bundled];
+            if (enc.length) {
+                NSString *licKey = lx_kc_get(kKeychainAcct);
+                NSData *pk = lx_fetch_pak_key(licKey);
+                if (pk) {
+                    payload = lx_decrypt_bundle_pak(enc, pk);
+                    if (payload) {
+                        [log addObject:[NSString stringWithFormat:@"∎ paket didekripsi (%lu byte)",
+                                        (unsigned long)payload.length]];
+                    } else {
+                        [log addObject:@"✕ dekripsi paket gagal"];
+                    }
+                } else {
+                    [log addObject:@"✕ kunci paket tidak diperoleh"];
+                }
+            }
+            if (!payload) {
+                // fallback: file manual di payloads/ (kompatibilitas)
+                NSString *src = [[lx_ws() stringByAppendingPathComponent:@"payloads"]
+                                    stringByAppendingPathComponent:r.payload];
+                payload = [NSData dataWithContentsOfFile:src];
+            }
             if (!payload) { [log addObject:[NSString stringWithFormat:@"✕ payload hilang: %@", r.payload]]; fail++; continue; }
 
             if (r.sha256.length) {
